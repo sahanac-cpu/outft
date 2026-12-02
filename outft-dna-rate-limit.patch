@@ -1,0 +1,154 @@
+From 7e0ebaf4f0453fcaa6a8db36db3604efd2507d1e Mon Sep 17 00:00:00 2001
+From: outft <noreply@outft.app>
+Date: Wed, 2 Dec 2026 23:49:30 +0000
+Subject: [PATCH] Rate-limit public analysis endpoints so they can't drain the
+ Anthropic budget
+
+---
+ server.js                                     | 17 ++++++++
+ supabase/functions/analyze-image/index.ts     | 36 ++++++++++++++++
+ .../migrations/0007_analysis_rate_limit.sql   | 42 +++++++++++++++++++
+ 3 files changed, 95 insertions(+)
+ create mode 100644 supabase/migrations/0007_analysis_rate_limit.sql
+
+diff --git a/server.js b/server.js
+index 225056a..3f1e1f6 100644
+--- a/server.js
++++ b/server.js
+@@ -8,6 +8,7 @@ import { dirname, join } from 'path';
+ const __dirname = dirname(fileURLToPath(import.meta.url));
+ const app = express();
+ 
++app.set('trust proxy', true);
+ app.use(cors());
+ app.use(express.json({ limit: '20mb' }));
+ app.use(express.static(join(__dirname, 'public')));
+@@ -18,7 +19,23 @@ app.get('/api/health', (_req, res) => {
+   res.json({ ok: true, isConfigured: Boolean(process.env.ANTHROPIC_API_KEY) });
+ });
+ 
++// Simple in-memory per-IP rate limit so the public endpoint can't drain the
++// Anthropic budget. Resets on restart; fine for a single Railway instance.
++const RATE_LIMIT = Number(process.env.ANALYZE_PER_IP_HOURLY || 20);
++const hits = new Map();
++function rateLimited(ip) {
++  const now = Date.now();
++  const recent = (hits.get(ip) || []).filter((t) => now - t < 3_600_000);
++  recent.push(now);
++  hits.set(ip, recent);
++  if (hits.size > 10_000) hits.clear();
++  return recent.length > RATE_LIMIT;
++}
++
+ app.post('/api/analyze', async (req, res) => {
++  if (rateLimited(req.ip || 'unknown')) {
++    return res.status(429).json({ error: "You've analyzed a lot of fits this hour. Try again a little later." });
++  }
+   const { imageBase64, mediaType = 'image/jpeg' } = req.body;
+   if (!imageBase64) return res.status(400).json({ error: 'imageBase64 required' });
+   if (typeof imageBase64 !== 'string') return res.status(400).json({ error: 'imageBase64 must be a string' });
+diff --git a/supabase/functions/analyze-image/index.ts b/supabase/functions/analyze-image/index.ts
+index d2fee1e..4095191 100644
+--- a/supabase/functions/analyze-image/index.ts
++++ b/supabase/functions/analyze-image/index.ts
+@@ -1052,6 +1052,35 @@ function json(body: unknown, status = 200): Response {
+   return new Response(JSON.stringify(body), { status, headers: { ...CORS, 'content-type': 'application/json' } });
+ }
+ 
++// ---- Rate limiting (see migration 0007). Per-client hourly cap plus a global
++// daily cap, so a leaked URL can't drain the Anthropic budget. Limits are
++// tunable via env without a redeploy of the app.
++const PER_CLIENT_HOURLY = Number(Deno.env.get('ANALYZE_PER_CLIENT_HOURLY') || 20);
++const GLOBAL_DAILY = Number(Deno.env.get('ANALYZE_GLOBAL_DAILY') || 3000);
++
++async function consumeQuota(bucket: string, limit: number, windowSeconds: number): Promise<boolean> {
++  const url = Deno.env.get('SUPABASE_URL');
++  const key = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY');
++  if (!url || !key) return true; // not configured: fail open rather than break captures
++  try {
++    const res = await fetch(`${url}/rest/v1/rpc/consume_analysis_quota`, {
++      method: 'POST',
++      headers: { apikey: key, Authorization: `Bearer ${key}`, 'content-type': 'application/json' },
++      body: JSON.stringify({ p_bucket: bucket, p_limit: limit, p_window_seconds: windowSeconds }),
++    });
++    if (!res.ok) { console.warn('rate limit rpc failed', res.status); return true; }
++    return (await res.json()) === true;
++  } catch (e) {
++    console.warn('rate limit rpc error', e);
++    return true;
++  }
++}
++
++function clientId(req: Request): string {
++  const fwd = req.headers.get('x-forwarded-for') ?? '';
++  return fwd.split(',')[0].trim() || req.headers.get('cf-connecting-ip') || 'unknown';
++}
++
+ Deno.serve(async (req) => {
+   if (req.method === 'OPTIONS') return new Response('ok', { headers: CORS });
+   if (req.method !== 'POST') return json({ error: 'METHOD_NOT_ALLOWED' }, 405);
+@@ -1065,6 +1094,13 @@ Deno.serve(async (req) => {
+   if (!ALLOWED_MEDIA.has(mediaType)) return json({ error: 'Unsupported image type' }, 400);
+   if (imageBase64.length > MAX_BASE64) return json({ error: 'Image is too large' }, 413);
+ 
++  if (!(await consumeQuota(`ip:${clientId(req)}`, PER_CLIENT_HOURLY, 3600))) {
++    return json({ error: "You've analyzed a lot of fits this hour. Try again a little later." }, 429);
++  }
++  if (!(await consumeQuota('global', GLOBAL_DAILY, 86400))) {
++    return json({ error: 'outft is very busy right now. Please try again later.' }, 429);
++  }
++
+   const apiKey = Deno.env.get('ANTHROPIC_API_KEY');
+   if (!apiKey) return json({ error: 'ANTHROPIC_API_KEY not set' }, 500);
+ 
+diff --git a/supabase/migrations/0007_analysis_rate_limit.sql b/supabase/migrations/0007_analysis_rate_limit.sql
+new file mode 100644
+index 0000000..203a787
+--- /dev/null
++++ b/supabase/migrations/0007_analysis_rate_limit.sql
+@@ -0,0 +1,42 @@
++-- Rate limiting for the public analyze-image Edge Function.
++-- analyze-image runs with verify_jwt disabled (guest captures), so without a
++-- cap anyone who finds the URL can spend the Anthropic budget. The function
++-- calls consume_analysis_quota() with the service role before every model call.
++
++create table if not exists public.analysis_rate_limits (
++  bucket       text        not null,
++  window_start timestamptz not null,
++  hits         integer     not null default 0,
++  primary key (bucket, window_start)
++);
++
++alter table public.analysis_rate_limits enable row level security;
++-- No policies: only the service role (which bypasses RLS) touches this table.
++
++create or replace function public.consume_analysis_quota(
++  p_bucket text,
++  p_limit integer,
++  p_window_seconds integer
++) returns boolean
++language plpgsql
++security definer
++set search_path = public
++as $$
++declare
++  v_window timestamptz := to_timestamp(floor(extract(epoch from now()) / p_window_seconds) * p_window_seconds);
++  v_hits integer;
++begin
++  insert into analysis_rate_limits (bucket, window_start, hits)
++  values (p_bucket, v_window, 1)
++  on conflict (bucket, window_start) do update set hits = analysis_rate_limits.hits + 1
++  returning hits into v_hits;
++
++  -- Opportunistic cleanup of old windows.
++  delete from analysis_rate_limits where window_start < now() - interval '2 days';
++
++  return v_hits <= p_limit;
++end;
++$$;
++
++revoke all on function public.consume_analysis_quota(text, integer, integer) from public, anon, authenticated;
++grant execute on function public.consume_analysis_quota(text, integer, integer) to service_role;
+-- 
+2.43.0
+
