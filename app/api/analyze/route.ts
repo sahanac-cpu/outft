@@ -524,7 +524,30 @@ MISCELLANEOUS NICHE:
 - tags: 4-6 concise style descriptors (e.g. "neutral palette", "wide leg", "structured")
 - insight: one sentence max 16 words about the dominant aesthetic quality`;
 
+// Best-effort per-IP rate limit so this public endpoint can't drain the
+// Anthropic budget. In-memory, so it's per serverless instance — enough to stop
+// casual abuse; tune with ANALYZE_PER_IP_HOURLY.
+const RATE_LIMIT = Number(process.env.ANALYZE_PER_IP_HOURLY || 10);
+const hits = new Map<string, number[]>();
+
+function rateLimited(ip: string): boolean {
+  const now = Date.now();
+  const recent = (hits.get(ip) ?? []).filter((t) => now - t < 3_600_000);
+  recent.push(now);
+  hits.set(ip, recent);
+  if (hits.size > 10_000) hits.clear();
+  return recent.length > RATE_LIMIT;
+}
+
 export async function POST(request: Request) {
+  const ip = (request.headers.get("x-forwarded-for") ?? "").split(",")[0].trim() || "unknown";
+  if (rateLimited(ip)) {
+    return NextResponse.json(
+      { error: "You've tried a lot of fits this hour. Join the beta to keep going." },
+      { status: 429 },
+    );
+  }
+
   let body: { imageBase64?: unknown; mediaType?: unknown };
   try {
     body = await request.json();
