@@ -7,6 +7,7 @@ import Link from "next/link";
 import { Logo } from "./logo";
 
 type Kind = "waitlist" | "creator";
+type Device = "ios" | "android";
 type Status = "idle" | "loading" | "success" | "error";
 
 const BARS = Array.from({ length: 48 }, (_, i) => ({
@@ -21,6 +22,7 @@ export function JoinFlow() {
   const [message, setMessage] = useState("");
   const [position, setPosition] = useState<number | null>(null);
   const [source, setSource] = useState("join");
+  const [device, setDevice] = useState<Device>("ios");
   const emailRef = useRef<HTMLInputElement>(null);
   const reduce = useReducedMotionSafe();
 
@@ -37,7 +39,7 @@ export function JoinFlow() {
       const res = await fetch("/api/subscribe", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email, handle, kind, source }),
+        body: JSON.stringify({ email, handle, kind, device, source }),
       });
       const data = await res.json();
       if (!res.ok) {
@@ -73,7 +75,7 @@ export function JoinFlow() {
         <div className="text-center">
           <Logo size="1.5rem" href={null} />
           <div className="mt-1 text-[8px] uppercase tracking-[0.32em] text-grey">
-            {kind === "creator" ? "creator application" : "access requested"}
+            {kind === "creator" ? "creator application" : "beta requested"}
           </div>
         </div>
         <div className="my-5 grid place-items-center">
@@ -84,9 +86,9 @@ export function JoinFlow() {
           </div>
         </div>
         {[
-          ["Status", kind === "creator" ? "Under review" : "On the list"],
+          ["Status", kind === "creator" ? "Under review" : "On the beta list"],
           ["You are", position ? `No. ${String(position).padStart(4, "0")}` : "Saved"],
-          ["Opens", "In small rooms"],
+          ["Invite via", device === "ios" ? "TestFlight" : "Google Play"],
         ].map(([k, v], i) => (
           <div
             key={k}
@@ -144,7 +146,7 @@ export function JoinFlow() {
               />
             )}
             <span className="relative">
-              {k === "waitlist" ? "Waitlist" : "Creator"}
+              {k === "waitlist" ? "Beta" : "Creator"}
             </span>
           </button>
         ))}
@@ -165,6 +167,26 @@ export function JoinFlow() {
             placeholder="you@studio.com"
             className="w-full rounded-xl border border-line2 bg-white px-4 py-3.5 text-[15px] text-ink outline-none transition-colors placeholder:text-grey-soft focus:border-ink"
           />
+        </div>
+
+        <div className="flex flex-col gap-2">
+          <span className="text-[11px] uppercase tracking-[0.16em] text-ink2">Your phone</span>
+          <div className="flex gap-2" role="radiogroup" aria-label="Your phone">
+            {(["ios", "android"] as Device[]).map((d) => (
+              <button
+                key={d}
+                type="button"
+                role="radio"
+                aria-checked={device === d}
+                onClick={() => setDevice(d)}
+                className={`flex-1 rounded-xl border px-4 py-3 text-[13px] transition-colors ${
+                  device === d ? "border-ink bg-ink text-white" : "border-line2 bg-white text-ink2 hover:border-ink"
+                }`}
+              >
+                {d === "ios" ? "iPhone" : "Android"}
+              </button>
+            ))}
+          </div>
         </div>
 
         <AnimatePresence initial={false}>
@@ -215,7 +237,7 @@ export function JoinFlow() {
           ) : kind === "creator" ? (
             "Apply as a creator"
           ) : (
-            "Request access"
+            "Get the beta"
           )}
         </button>
         <p className="text-center text-[11px] leading-relaxed text-grey">

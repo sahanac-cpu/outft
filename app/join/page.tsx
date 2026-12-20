@@ -2,9 +2,9 @@ import type { Metadata } from "next";
 import { JoinFlow } from "@/components/join-flow";
 
 export const metadata: Metadata = {
-  title: "Request access. OUTFT.",
+  title: "Get the beta. OUTFT.",
   description:
-    "Join the OUTFT waitlist or apply as a creator. Opening in small rooms.",
+    "Get the OUTFT beta on iPhone or Android, or apply as a creator. Opening in small rooms.",
 };
 
 export default function JoinPage() {
@@ -29,14 +29,14 @@ export default function JoinPage() {
             <span className="italic">room.</span>
           </h1>
           <p className="mt-7 max-w-[40ch] text-[15px] leading-relaxed text-ink2">
-            outft opens a few people at a time so the first feeds stay good. Take
-            the waitlist, or apply as a creator and earn a place in the feeds
-            you want to be in.
+            The outft beta opens a few people at a time so the first feeds stay
+            good. Ask for a beta invite, or apply as a creator and earn a place
+            in the feeds you want to be in.
           </p>
 
           <dl className="mt-10 flex flex-col divide-y divide-line border-y border-line">
             {[
-              ["Waitlist", "An invite when your room opens. Bring your friends."],
+              ["Beta", "A TestFlight or Google Play invite when your room opens. Bring your friends."],
               ["Creator", "Reviewed by hand. Early access, a public profile, a place in people's feeds."],
             ].map(([k, v]) => (
               <div key={k} className="flex gap-6 py-5">
